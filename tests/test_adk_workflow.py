@@ -1,0 +1,414 @@
+"""Mocked ADK trajectory, live-Docker repair-loop, and CLI tests (M4)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncGenerator
+from typing import Any
+
+import docker
+import pytest
+from google.adk.agents import LlmAgent, LoopAgent, ParallelAgent, SequentialAgent
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
+from google.genai import types
+from pydantic import PrivateAttr
+
+from stress_swarm import cli
+from stress_swarm.agent import build_root_agent, root_agent, run_swarm
+from stress_swarm.config import SwarmSettings
+from stress_swarm.schemas import (
+    AntiTestBundle,
+    CodeArtifact,
+    Language,
+    MathAnalysis,
+    RepairPatch,
+    Verdict,
+)
+
+
+def _docker_available() -> bool:
+    try:
+        docker.from_env().ping()
+        return True
+    except Exception:
+        return False
+
+
+class ScriptedSwarmLlm(BaseLlm):
+    """Deterministic role-aware mock ``BaseLlm`` for testing full Google ADK trajectories."""
+
+    _calls: list[str] = PrivateAttr(default_factory=list)
+    _repair_count: int = PrivateAttr(default=0)
+    _payloads: dict[str, Any] = PrivateAttr(default_factory=dict)
+
+    def __init__(self, *, model: str, payloads: dict[str, Any]) -> None:
+        super().__init__(model=model)
+        self._payloads = payloads
+
+    @classmethod
+    def supported_models(cls) -> list[str]:
+        return [r".*"]
+
+    async def generate_content_async(
+        self,
+        llm_request: LlmRequest,
+        stream: bool = False,
+    ) -> AsyncGenerator[LlmResponse, None]:
+        sys_inst = ""
+        if llm_request.config and llm_request.config.system_instruction:
+            sys_inst = str(llm_request.config.system_instruction)
+
+        if "MathAnalysis" in sys_inst and "Problem Statement:" in sys_inst and "RepairAgent" not in sys_inst and "BruteForceOracleAgent" not in sys_inst and "OptimalSolverAgent" not in sys_inst and "AntiTestGeneratorAgent" not in sys_inst:
+            key = "math_reducer"
+        elif "BruteForceOracleAgent" in sys_inst:
+            key = "oracle"
+        elif "OptimalSolverAgent" in sys_inst:
+            key = "optimal"
+        elif "AntiTestGeneratorAgent" in sys_inst:
+            key = "antitest"
+        elif "RepairAgent" in sys_inst:
+            self._repair_count += 1
+            key = f"repair_{self._repair_count}"
+            if key not in self._payloads:
+                key = "repair"
+        else:
+            key = "unknown"
+
+        self._calls.append(key)
+        payload = self._payloads[key]
+        if hasattr(payload, "model_dump_json"):
+            text = payload.model_dump_json()
+        elif isinstance(payload, dict):
+            text = json.dumps(payload)
+        else:
+            text = str(payload)
+
+        yield LlmResponse(
+            content=types.Content(
+                role="model",
+                parts=[types.Part.from_text(text=text)],
+            ),
+            turn_complete=True,
+        )
+
+
+def _sample_payloads(*, include_fence_on_repair: bool = True) -> dict[str, Any]:
+    math_analysis = MathAnalysis(
+        problem_summary="Given N integers, compute the sum of distinct elements.",
+        input_constraints=["1 <= N <= 1e5", "1 <= a_i <= 1e9"],
+        invariants=["Result depends only on the underlying mathematical set of values."],
+        recurrences_or_observations=["Sort and deduplicate, or insert into hash set."],
+        target_time_complexity="O(N log N)",
+        target_space_complexity="O(N)",
+        edge_case_catalog=["All equal", "Non-adjacent duplicates", "Single element"],
+        algorithmic_strategy="Sort array, then skip elements equal to predecessor.",
+        brute_force_strategy="Insert into std::set and sum.",
+    )
+
+    oracle = CodeArtifact(
+        language=Language.CPP20,
+        code="""#include <iostream>
+#include <set>
+int main() {
+    int n;
+    if (!(std::cin >> n)) return 0;
+    std::set<long long> s;
+    for (int i = 0; i < n; ++i) {
+        long long x;
+        std::cin >> x;
+        s.insert(x);
+    }
+    long long ans = 0;
+    for (long long v : s) ans += v;
+    std::cout << ans << "\\n";
+    return 0;
+}""",
+    )
+
+    # Deliberately buggy optimal solver: skips sorting before deduplicating!
+    buggy_optimal = CodeArtifact(
+        language=Language.CPP20,
+        code="""#include <iostream>
+#include <vector>
+int main() {
+    int n;
+    if (!(std::cin >> n)) return 0;
+    std::vector<long long> a(n);
+    for (int i = 0; i < n; ++i) std::cin >> a[i];
+    long long ans = 0;
+    for (int i = 0; i < n; ++i) {
+        if (i == 0 || a[i] != a[i - 1]) ans += a[i];
+    }
+    std::cout << ans << "\\n";
+    return 0;
+}""",
+    )
+
+    antitest = AntiTestBundle(
+        validator_py="""import sys
+toks = sys.stdin.read().split()
+if not toks:
+    sys.exit(1)
+n = int(toks[0])
+if n < 1 or n > 200000 or len(toks) != n + 1:
+    sys.exit(1)
+vals = [int(x) for x in toks[1:]]
+if any(v < 1 or v > 10**9 for v in vals):
+    sys.exit(1)
+""",
+        random_generator_py="""import random, sys
+rng = random.Random(int(sys.argv[1]))
+n = rng.randint(4, 9)
+vals = [rng.randint(1, 6) for _ in range(n)]
+print(n)
+print(" ".join(map(str, vals)))
+""",
+        worst_case_generator_py="""import sys
+n = 50000
+print(n)
+print(" ".join(str((i % 1000) + 1) for i in range(n)))
+""",
+        edge_cases=["1\n42\n", "4\n5 1 5 2\n"],
+    )
+
+    fixed_cpp = """#include <algorithm>
+#include <iostream>
+#include <vector>
+int main() {
+    std::ios::sync_with_stdio(false);
+    std::cin.tie(nullptr);
+    int n;
+    if (!(std::cin >> n)) return 0;
+    std::vector<long long> a(n);
+    for (int i = 0; i < n; ++i) std::cin >> a[i];
+    std::sort(a.begin(), a.end());
+    a.erase(std::unique(a.begin(), a.end()), a.end());
+    long long ans = 0;
+    for (long long v : a) ans += v;
+    std::cout << ans << "\\n";
+    return 0;
+}"""
+    if include_fence_on_repair:
+        fixed_cpp = f"```cpp\n{fixed_cpp}\n```"
+
+    repair = RepairPatch(
+        diagnosis="Solver only skipped adjacent duplicates without sorting first.",
+        root_cause="Non-adjacent duplicates such as [1, 2, 1] were summed twice.",
+        fixed_code=fixed_cpp,
+        language=Language.CPP20,
+    )
+
+    return {
+        "math_reducer": math_analysis,
+        "oracle": oracle,
+        "optimal": buggy_optimal,
+        "antitest": antitest,
+        "repair": repair,
+    }
+
+
+def test_root_agent_topology_and_free_tier_models() -> None:
+    assert isinstance(root_agent, SequentialAgent)
+    assert root_agent.name == "AlgorithmicStressSwarm"
+    assert len(root_agent.sub_agents) == 3
+
+    stage1, stage2, stage3 = root_agent.sub_agents
+    assert isinstance(stage1, LlmAgent)
+    assert stage1.name == "MathReducerAgent"
+    assert stage1.model.model == "gemini-3.8-flash"
+
+    assert isinstance(stage2, ParallelAgent)
+    assert stage2.name == "SynthesisSquad"
+    assert len(stage2.sub_agents) == 3
+    squad_models = {sub.name: sub.model.model for sub in stage2.sub_agents}
+    assert squad_models == {
+        "BruteForceOracleAgent": "gemini-3.5-flash-lite",
+        "OptimalSolverAgent": "gemini-3.8-flash",
+        "AntiTestGeneratorAgent": "gemini-3.5-flash-lite",
+    }
+
+    assert isinstance(stage3, LoopAgent)
+    assert stage3.name == "RepairLoop"
+    assert stage3.max_iterations == 3
+    assert [sub.name for sub in stage3.sub_agents] == [
+        "DifferentialStressVerifier",
+        "RepairAgent",
+    ]
+    repair_agent = stage3.sub_agents[1]
+    assert isinstance(repair_agent, LlmAgent)
+    assert repair_agent.model.model == "gemini-3.8-flash"
+
+
+@pytest.mark.integration
+async def test_mocked_adk_trajectory_with_stub_fuzzer() -> None:
+    payloads = _sample_payloads()
+    primary_mock = ScriptedSwarmLlm(model="gemini-3.8-flash", payloads=payloads)
+    fast_mock = ScriptedSwarmLlm(model="gemini-3.5-flash-lite", payloads=payloads)
+
+    class StubFuzzer:
+        def __init__(self) -> None:
+            self.runs = 0
+
+        def run(self, *, optimal_code: str, **kwargs: Any) -> Any:
+            from stress_swarm.schemas import CounterexampleReport
+
+            self.runs += 1
+            if "std::sort" not in optimal_code:
+                return CounterexampleReport(
+                    found=True,
+                    verdict=Verdict.WA,
+                    failure_category="wrong_answer",
+                    original_input="6\n9 4 1 9 2 8\n",
+                    minimized_input="3\n1 2 1\n",
+                    oracle_output="3",
+                    optimal_output="4",
+                    tests_run=3,
+                    minimizer_steps=4,
+                )
+            return CounterexampleReport(
+                found=False,
+                verdict=Verdict.AC,
+                tests_run=15,
+                worst_case_elapsed_ms=11.4,
+            )
+
+    fuzzer = StubFuzzer()
+    telemetry = await run_swarm(
+        "Compute the sum of distinct values in an array of N integers.",
+        problem_id="distinct-sum-mock",
+        fuzzer=fuzzer,  # type: ignore[arg-type]
+        primary_llm=primary_mock,
+        fast_llm=fast_mock,
+    )
+
+    assert telemetry.final_verdict == Verdict.AC
+    assert telemetry.status == "completed"
+    assert telemetry.estimated_cost_usd == 0.0
+    assert telemetry.iterations_used == 2
+    assert fuzzer.runs == 2
+    assert "math_reducer" in primary_mock._calls
+    assert "optimal" in primary_mock._calls
+    assert "repair" in primary_mock._calls
+    assert set(fast_mock._calls) == {"oracle", "antitest"}
+    assert telemetry.counterexample_history[0].verdict == Verdict.WA
+    assert telemetry.counterexample_history[1].verdict == Verdict.AC
+    assert "std::sort" in telemetry.final_code
+    assert "+    std::sort" in telemetry.unified_diff
+
+
+@pytest.mark.sandbox
+@pytest.mark.integration
+async def test_adk_swarm_end_to_end_live_docker_repair() -> None:
+    if not _docker_available():
+        pytest.fail("Docker daemon not available for live ADK + Docker end-to-end test.")
+
+    payloads = _sample_payloads(include_fence_on_repair=True)
+    primary_mock = ScriptedSwarmLlm(model="gemini-3.8-flash", payloads=payloads)
+    fast_mock = ScriptedSwarmLlm(model="gemini-3.5-flash-lite", payloads=payloads)
+    settings = SwarmSettings(_env_file=None, sandbox_time_limit_ms=1500)
+
+    telemetry = await run_swarm(
+        "Compute the sum of distinct values in an array of N integers.",
+        problem_id="distinct-sum-live-docker",
+        num_random_tests=10,
+        num_worst_case_tests=1,
+        settings=settings,
+        primary_llm=primary_mock,
+        fast_llm=fast_mock,
+    )
+
+    assert telemetry.final_verdict == Verdict.AC
+    assert telemetry.status == "completed"
+    assert telemetry.iterations_used == 2
+    assert telemetry.counterexample_history[0].verdict == Verdict.WA
+    assert telemetry.counterexample_history[0].minimized_size_bytes <= telemetry.counterexample_history[0].original_size_bytes
+    assert telemetry.counterexample_history[1].verdict == Verdict.AC
+    assert telemetry.counterexample_history[1].worst_case_elapsed_ms is not None
+    assert "std::sort" in telemetry.final_code
+    assert telemetry.unified_diff
+
+
+def test_cli_json_output_smoke(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from stress_swarm.schemas import CounterexampleReport, SwarmTelemetry
+
+    fake_telemetry = SwarmTelemetry(
+        problem_id="smoke-1",
+        status="completed",
+        final_verdict=Verdict.AC,
+        iterations_used=1,
+        models_used={"primary": "gemini-3.8-flash", "fast": "gemini-3.5-flash-lite"},
+        estimated_cost_usd=0.0,
+        wall_time_ms=123.4,
+        counterexample_history=[CounterexampleReport(found=False, verdict=Verdict.AC, tests_run=10)],
+        final_code="int main() { return 0; }",
+    )
+    monkeypatch.setattr(cli, "run_swarm_sync", lambda *a, **kw: fake_telemetry)
+
+    rc = cli.main(["--problem", "Sum two numbers", "--problem-id", "smoke-1", "--json"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    parsed = json.loads(captured.out)
+    assert parsed["problem_id"] == "smoke-1"
+    assert parsed["final_verdict"] == "AC"
+    assert parsed["estimated_cost_usd"] == 0.0
+    assert build_root_agent is not None
+
+
+@pytest.mark.integration
+async def test_repair_loop_respects_max_iterations_and_verifies_third_repair() -> None:
+    payloads = _sample_payloads()
+    # Keep returning buggy code for repair_1, repair_2, and fixed code on repair_3
+    buggy_patch = RepairPatch(
+        diagnosis="Still missing edge case.",
+        root_cause="Placeholder buggy patch.",
+        fixed_code=payloads["optimal"].code,
+        language=Language.CPP20,
+    )
+    payloads["repair_1"] = buggy_patch
+    payloads["repair_2"] = buggy_patch
+    payloads["repair_3"] = payloads["repair"]
+
+    primary_mock = ScriptedSwarmLlm(model="gemini-3.8-flash", payloads=payloads)
+    fast_mock = ScriptedSwarmLlm(model="gemini-3.5-flash-lite", payloads=payloads)
+
+    class StubFuzzer:
+        def __init__(self) -> None:
+            self.runs = 0
+
+        def run(self, *, optimal_code: str, **kwargs: Any) -> Any:
+            from stress_swarm.schemas import CounterexampleReport
+
+            self.runs += 1
+            if "std::sort" not in optimal_code:
+                return CounterexampleReport(
+                    found=True,
+                    verdict=Verdict.WA,
+                    failure_category="wrong_answer",
+                    original_input="3\n1 2 1\n",
+                    minimized_input="3\n1 2 1\n",
+                    oracle_output="3",
+                    optimal_output="4",
+                    tests_run=1,
+                )
+            return CounterexampleReport(found=False, verdict=Verdict.AC, tests_run=10)
+
+    fuzzer = StubFuzzer()
+    telemetry = await run_swarm(
+        "Compute sum of distinct values.",
+        problem_id="max-iter-3",
+        fuzzer=fuzzer,  # type: ignore[arg-type]
+        primary_llm=primary_mock,
+        fast_llm=fast_mock,
+    )
+
+    assert telemetry.final_verdict == Verdict.AC
+    assert fuzzer.runs == 4  # 3 in-loop checks + 1 final verification after 3rd repair
+    assert telemetry.iterations_used == 4
+    assert [c for c in primary_mock._calls if c.startswith("repair")] == [
+        "repair_1",
+        "repair_2",
+        "repair_3",
+    ]
+
