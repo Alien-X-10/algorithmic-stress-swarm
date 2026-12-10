@@ -102,3 +102,20 @@ Observed in automated test [`test_ablation_harness_resume_and_report_generator`]
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `single_shot` | 1 | 0.0% (0/1) | 0.0% | 0.0% | 0.0% | $0.00 |
 | `full_swarm` | 1 | 100.0% (1/1) | 100.0% | 100.0% | 100.0% | $0.00 |
+
+
+## Summary Table
+
+| Mode | N | Pass@1 | Test-Case Acc | Internal Catch Rate | Repair Recovery | Avg Shrink | Avg Iters | Avg Latency | Cost (USD) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `single_shot` | 15 | 100.0% (15/15) | 100.0% | 0.0% | 0.0% | 0.0% | 1.00 | 12.70s | $0.00 |
+| `swarm_no_minimizer` | 15 | 100.0% (15/15) | 100.0% | 0.0% | 0.0% | 0.0% | 1.00 | 121.41s | $0.00 |
+| `full_swarm` | 15 | 100.0% (15/15) | 100.0% | 0.0% | 0.0% | 0.0% | 1.00 | 84.79s | $0.00 |
+
+## Verdict Breakdown
+
+| Mode | Verdicts |
+| :--- | :--- |
+| `single_shot` | `AC`: 15 |
+| `swarm_no_minimizer` | `AC`: 15 |
+| `full_swarm` | `AC`: 15 |
