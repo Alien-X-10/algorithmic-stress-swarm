@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from typing import Any
 
 import docker
@@ -411,4 +413,95 @@ async def test_repair_loop_respects_max_iterations_and_verifies_third_repair() -
         "repair_2",
         "repair_3",
     ]
+
+
+@pytest.mark.sandbox
+@pytest.mark.integration
+async def test_ablation_harness_resume_and_report_generator(tmp_path: Path) -> None:
+    if not _docker_available():
+        pytest.fail("Docker daemon not available for benchmark evaluation test.")
+
+    repo_root = Path(__file__).resolve().parents[1]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
+    from benchmarks.report_generator import aggregate_records, render_markdown_report
+    from benchmarks.run_ablation import (
+        iter_code_contests_problems,
+        load_completed_keys,
+        run_ablation_suite,
+    )
+
+    sample_jsonl = tmp_path / "code_contests_sample.jsonl"
+    record = {
+        "name": "distinct-sum-bench",
+        "description": "Compute the sum of distinct values in an array of N integers.",
+        "difficulty": 2,
+        "time_limit": {"seconds": 2, "nanos": 0},
+        "public_tests": {"input": ["3\n1 2 1\n", "4\n5 5 5 5\n"], "output": ["3\n", "5\n"]},
+        "private_tests": {"input": ["5\n10 20 10 30 20\n"], "output": ["60\n"]},
+    }
+    sample_jsonl.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    problems = list(iter_code_contests_problems(local_jsonl=sample_jsonl, limit=5))
+    assert len(problems) == 1
+    assert len(problems[0].inputs) == 3
+
+    payloads = _sample_payloads()
+    settings = SwarmSettings(_env_file=None, sandbox_time_limit_ms=1500)
+    out_jsonl = tmp_path / "ablation.jsonl"
+
+    # Single-shot uses buggy code (fails WA); full_swarm catches and repairs to AC!
+    def _single_shot_buggy(_suite: Any) -> str:
+        return payloads["optimal"].code
+
+    first_records = await run_ablation_suite(
+        problems,
+        modes=["single_shot", "full_swarm"],
+        output_path=out_jsonl,
+        resume=True,
+        settings=settings,
+        num_random_tests=8,
+        num_worst_case_tests=1,
+        single_shot_solver=_single_shot_buggy,
+        primary_llm=ScriptedSwarmLlm(model="gemini-3.8-flash", payloads=payloads),
+        fast_llm=ScriptedSwarmLlm(model="gemini-3.5-flash-lite", payloads=payloads),
+    )
+    assert len(first_records) == 2
+
+    by_mode = {r["mode"]: r for r in first_records}
+    assert by_mode["single_shot"]["solved"] is False
+    assert by_mode["single_shot"]["verdict"] == "WA"
+    assert by_mode["full_swarm"]["solved"] is True
+    assert by_mode["full_swarm"]["verdict"] == "AC"
+    assert by_mode["full_swarm"]["caught_bug_internally"] is True
+    assert by_mode["full_swarm"]["recovered_after_catch"] is True
+    assert by_mode["full_swarm"]["estimated_cost_usd"] == 0.0
+
+    # Verify resumability skips already-completed (mode, problem_id) entries
+    assert len(load_completed_keys(out_jsonl)) == 2
+    resumed_records = await run_ablation_suite(
+        problems,
+        modes=["single_shot", "full_swarm"],
+        output_path=out_jsonl,
+        resume=True,
+        settings=settings,
+        single_shot_solver=_single_shot_buggy,
+        primary_llm=ScriptedSwarmLlm(model="gemini-3.8-flash", payloads=payloads),
+        fast_llm=ScriptedSwarmLlm(model="gemini-3.5-flash-lite", payloads=payloads),
+    )
+    assert resumed_records == []
+
+    # Verify report generator aggregates and renders Markdown ablation table
+    aggregates = aggregate_records(first_records)
+    assert [a.mode for a in aggregates] == ["single_shot", "full_swarm"]
+    assert aggregates[0].pass_at_1_pct == pytest.approx(0.0)
+    assert aggregates[1].pass_at_1_pct == pytest.approx(100.0)
+    assert aggregates[1].repair_recovery_pct == pytest.approx(100.0)
+
+    md = render_markdown_report(first_records)
+    assert "| `single_shot` |" in md
+    assert "| `full_swarm` |" in md
+    assert "$0.00" in md
+
 
