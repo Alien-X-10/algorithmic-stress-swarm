@@ -119,3 +119,23 @@ Observed in automated test [`test_ablation_harness_resume_and_report_generator`]
 | `single_shot` | `AC`: 15 |
 | `swarm_no_minimizer` | `AC`: 15 |
 | `full_swarm` | `AC`: 15 |
+
+---
+
+### Hard Traps Benchmark (`benchmarks/data/hard_traps.jsonl`, N=10)
+
+Evaluated on 10 adversarial trap problems (32-bit/128-bit intermediate overflows, GCC 12 `std::unordered_map` `85229` anti-hash $O(N^2)$ TLE killers, negative modulo remainders, empty/`N=1` boundaries, and disconnected/cyclic graphs) using `benchmarks/run_ablation.py --local-jsonl benchmarks/data/hard_traps.jsonl --output benchmarks/results/hard_traps_ablation.jsonl --limit 10`:
+
+| Mode | N | Pass@1 | Test-Case Acc | Internal Catch Rate | Repair Recovery | Avg Shrink | Avg Iters | Avg Latency | Cost (USD) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `single_shot` | 10 | 100.0% (10/10) | 100.0% | 0.0% | 0.0% | 0.0% | 1.00 | 33.07s | $0.00 |
+| `swarm_no_minimizer` | 10 | 100.0% (10/10) | 100.0% | 10.0% | 0.0% | 0.0% | 1.30 | 203.83s | $0.00 |
+| `full_swarm` | 10 | 90.0% (9/10) | 98.3% | 0.0% | 0.0% | 0.0% | 1.00 | 160.29s | $0.00 |
+
+#### Hard Traps Verdict Breakdown
+
+| Mode | Verdicts |
+| :--- | :--- |
+| `single_shot` | `AC`: 10 |
+| `swarm_no_minimizer` | `AC`: 10 |
+| `full_swarm` | `AC`: 9, `WA`: 1 |
