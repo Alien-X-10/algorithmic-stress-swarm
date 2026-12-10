@@ -6,8 +6,18 @@ from google.adk.agents import LlmAgent, ParallelAgent
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.models.base_llm import BaseLlm
 
-from stress_swarm.agents import extract_user_problem, format_state_block, make_guarded_model
-from stress_swarm.config import CircuitBreaker, FreeTierRateLimiter, SwarmSettings
+from stress_swarm.agents import (
+    extract_user_problem,
+    format_state_block,
+    make_guarded_model,
+    make_rate_limit_before_model_callback,
+)
+from stress_swarm.config import (
+    CircuitBreaker,
+    FreeTierRateLimiter,
+    SwarmSettings,
+    get_gemini_retry_options,
+)
 from stress_swarm.schemas import AntiTestBundle, CodeArtifact
 
 
@@ -64,7 +74,9 @@ def build_synthesis_squad(
     primary_llm: BaseLlm | None = None,
     fast_llm: BaseLlm | None = None,
 ) -> ParallelAgent:
-    """Build Stage-2 ``SynthesisSquad`` ParallelAgent (Oracle + Optimal + AntiTest)."""
+    """Build Stage-2 ``SynthesisSquad`` ParallelAgent with HTTP retries and jittered pacing."""
+    retry_options = get_gemini_retry_options()
+
     oracle_agent = LlmAgent(
         name="BruteForceOracleAgent",
         description="Generates an obviously-correct C++20 brute-force oracle for small inputs.",
@@ -73,9 +85,16 @@ def build_synthesis_squad(
             settings=settings,
             rate_limiter=rate_limiter,
             circuit_breaker=circuit_breaker,
+            retry_options=retry_options,
             override_llm=fast_llm,
         ),
         instruction=_oracle_instruction,
+        before_model_callback=make_rate_limit_before_model_callback(
+            "brute_force_oracle",
+            settings=settings,
+            rate_limiter=rate_limiter,
+            circuit_breaker=circuit_breaker,
+        ),
         output_schema=CodeArtifact,
         output_key="oracle_artifact",
         disallow_transfer_to_parent=True,
@@ -91,9 +110,16 @@ def build_synthesis_squad(
             settings=settings,
             rate_limiter=rate_limiter,
             circuit_breaker=circuit_breaker,
+            retry_options=retry_options,
             override_llm=primary_llm,
         ),
         instruction=_optimal_instruction,
+        before_model_callback=make_rate_limit_before_model_callback(
+            "optimal_solver",
+            settings=settings,
+            rate_limiter=rate_limiter,
+            circuit_breaker=circuit_breaker,
+        ),
         output_schema=CodeArtifact,
         output_key="optimal_artifact",
         disallow_transfer_to_parent=True,
@@ -109,9 +135,16 @@ def build_synthesis_squad(
             settings=settings,
             rate_limiter=rate_limiter,
             circuit_breaker=circuit_breaker,
+            retry_options=retry_options,
             override_llm=fast_llm,
         ),
         instruction=_antitest_instruction,
+        before_model_callback=make_rate_limit_before_model_callback(
+            "anti_test_generator",
+            settings=settings,
+            rate_limiter=rate_limiter,
+            circuit_breaker=circuit_breaker,
+        ),
         output_schema=AntiTestBundle,
         output_key="anti_test_bundle",
         disallow_transfer_to_parent=True,

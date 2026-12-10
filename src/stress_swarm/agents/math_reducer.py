@@ -6,8 +6,17 @@ from google.adk.agents import LlmAgent
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.models.base_llm import BaseLlm
 
-from stress_swarm.agents import extract_user_problem, make_guarded_model
-from stress_swarm.config import CircuitBreaker, FreeTierRateLimiter, SwarmSettings
+from stress_swarm.agents import (
+    extract_user_problem,
+    make_guarded_model,
+    make_rate_limit_before_model_callback,
+)
+from stress_swarm.config import (
+    CircuitBreaker,
+    FreeTierRateLimiter,
+    SwarmSettings,
+    get_gemini_retry_options,
+)
 from stress_swarm.schemas import MathAnalysis
 
 
@@ -33,19 +42,27 @@ def build_math_reducer_agent(
     circuit_breaker: CircuitBreaker | None = None,
     override_llm: BaseLlm | None = None,
 ) -> LlmAgent:
-    """Build the Stage-1 ``MathReducerAgent`` using ``PRIMARY_MODEL``."""
+    """Build Stage-1 ``MathReducerAgent`` using ``Gemini`` with retry options and rate-limit jitter."""
     model = make_guarded_model(
         "math_reducer",
         settings=settings,
         rate_limiter=rate_limiter,
         circuit_breaker=circuit_breaker,
+        retry_options=get_gemini_retry_options(),
         override_llm=override_llm,
+    )
+    before_cb = make_rate_limit_before_model_callback(
+        "math_reducer",
+        settings=settings,
+        rate_limiter=rate_limiter,
+        circuit_breaker=circuit_breaker,
     )
     return LlmAgent(
         name="MathReducerAgent",
         description="Extracts discrete math invariants, recurrences, asymptotic bounds, and edge cases.",
         model=model,
         instruction=_math_reducer_instruction,
+        before_model_callback=before_cb,
         output_schema=MathAnalysis,
         output_key="math_analysis",
         disallow_transfer_to_parent=True,

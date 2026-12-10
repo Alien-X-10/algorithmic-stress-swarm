@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import re
 import threading
 import time
@@ -13,6 +14,7 @@ from enum import StrEnum
 from functools import lru_cache
 from typing import Any, Literal, TypeVar
 
+from google.genai import types
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -125,6 +127,8 @@ class SwarmSettings(BaseSettings):
     tpm_limit_primary: int = Field(default=250_000, ge=1)
     tpm_limit_fast: int = Field(default=500_000, ge=1)
     rate_limit_max_wait_seconds: float = Field(default=65.0, ge=0.0)
+    rate_limit_jitter_min_seconds: float = Field(default=0.2, ge=0.0)
+    rate_limit_jitter_max_seconds: float = Field(default=1.0, ge=0.0)
 
     # Circuit breaker settings
     circuit_breaker_failure_threshold: int = Field(default=3, ge=1)
@@ -170,6 +174,17 @@ _ROLE_TIER_MAP: dict[str, ModelTier] = {
 }
 
 
+def get_gemini_retry_options() -> types.HttpRetryOptions:
+    """Return exponential-backoff retry configuration for Google AI Studio 429/5xx resilience."""
+    return types.HttpRetryOptions(
+        initial_delay=2.0,
+        exp_base=2.0,
+        max_delay=30.0,
+        attempts=6,
+        http_status_codes=[429, 500, 502, 503, 504],
+    )
+
+
 def get_tier_for_role(role: str) -> ModelTier:
     """Resolve the model tier assigned to an agent role."""
     if role not in _ROLE_TIER_MAP:
@@ -206,11 +221,13 @@ class FreeTierRateLimiter:
         time_fn: Callable[[], float] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         async_sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+        jitter_rng: random.Random | None = None,
     ) -> None:
         self._settings = settings or SwarmSettings()
         self._time_fn = time_fn or time.monotonic
         self._sleep_fn = sleep_fn or time.sleep
         self._async_sleep_fn = async_sleep_fn or asyncio.sleep
+        self._jitter_rng = jitter_rng or random.Random()
         self._lock = threading.Lock()
         self._states: dict[ModelTier, _TierWindowState] = {
             ModelTier.PRIMARY: _TierWindowState(),
@@ -307,10 +324,25 @@ class FreeTierRateLimiter:
             self._sleep_fn(wait_for)
             waited_total += wait_for
 
-    async def aacquire(self, tier: ModelTier | str, estimated_tokens: int = 0) -> float:
-        """Async version of ``acquire`` for Google ADK async runner execution."""
+    async def aacquire(
+        self,
+        tier: ModelTier | str,
+        estimated_tokens: int = 0,
+        *,
+        jitter_range: tuple[float, float] | None = None,
+    ) -> float:
+        """Async version of ``acquire`` with optional pre-acquire jitter to prevent bursts."""
         resolved = ModelTier(tier) if isinstance(tier, str) else tier
         waited_total = 0.0
+        if jitter_range is not None:
+            low = max(0.0, float(jitter_range[0]))
+            high = max(low, float(jitter_range[1]))
+            if high > 0.0:
+                jitter = self._jitter_rng.uniform(low, high)
+                if jitter > 0.0:
+                    await self._async_sleep_fn(jitter)
+                    waited_total += jitter
+
         while True:
             wait_for = self._reserve_or_wait_duration(resolved, estimated_tokens)
             if wait_for <= 0.0:

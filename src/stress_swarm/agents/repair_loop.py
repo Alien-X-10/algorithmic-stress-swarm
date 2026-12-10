@@ -15,8 +15,19 @@ from google.adk.models.base_llm import BaseLlm
 from google.adk.tools import FunctionTool, ToolContext
 from pydantic import ConfigDict, PrivateAttr
 
-from stress_swarm.agents import extract_user_problem, format_state_block, make_guarded_model
-from stress_swarm.config import CircuitBreaker, FreeTierRateLimiter, SwarmSettings, get_settings
+from stress_swarm.agents import (
+    extract_user_problem,
+    format_state_block,
+    make_guarded_model,
+    make_rate_limit_before_model_callback,
+)
+from stress_swarm.config import (
+    CircuitBreaker,
+    FreeTierRateLimiter,
+    SwarmSettings,
+    get_gemini_retry_options,
+    get_settings,
+)
 from stress_swarm.fuzzer.differential import DifferentialFuzzer
 from stress_swarm.sandbox.runner import DockerSandbox
 from stress_swarm.sanitize import strip_code_fences
@@ -221,19 +232,27 @@ def build_repair_agent(
     circuit_breaker: CircuitBreaker | None = None,
     override_llm: BaseLlm | None = None,
 ) -> LlmAgent:
-    """Build ``RepairAgent`` using ``PRIMARY_MODEL``."""
+    """Build ``RepairAgent`` using ``Gemini`` with HTTP retries and jittered pacing."""
     model = make_guarded_model(
         "repair_agent",
         settings=settings,
         rate_limiter=rate_limiter,
         circuit_breaker=circuit_breaker,
+        retry_options=get_gemini_retry_options(),
         override_llm=override_llm,
+    )
+    before_cb = make_rate_limit_before_model_callback(
+        "repair_agent",
+        settings=settings,
+        rate_limiter=rate_limiter,
+        circuit_breaker=circuit_breaker,
     )
     return LlmAgent(
         name="RepairAgent",
         description="Repairs failing optimal C++20 code from minimized counterexamples and ASan/UBSan diagnostics.",
         model=model,
         instruction=_repair_instruction,
+        before_model_callback=before_cb,
         output_schema=RepairPatch,
         output_key="repair_patch",
         after_agent_callback=_after_repair_callback,

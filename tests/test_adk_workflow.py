@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ import docker
 import pytest
 from google.adk.agents import LlmAgent, LoopAgent, ParallelAgent, SequentialAgent
 from google.adk.models.base_llm import BaseLlm
+from google.adk.models.google_llm import Gemini
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types
@@ -212,6 +214,9 @@ int main() {
 
 
 def test_root_agent_topology_and_free_tier_models() -> None:
+    from stress_swarm.config import get_settings
+
+    active = get_settings()
     assert isinstance(root_agent, SequentialAgent)
     assert root_agent.name == "AlgorithmicStressSwarm"
     assert len(root_agent.sub_agents) == 3
@@ -219,16 +224,16 @@ def test_root_agent_topology_and_free_tier_models() -> None:
     stage1, stage2, stage3 = root_agent.sub_agents
     assert isinstance(stage1, LlmAgent)
     assert stage1.name == "MathReducerAgent"
-    assert stage1.model.model == "gemini-3.8-flash"
+    assert stage1.model.model == active.primary_model
 
     assert isinstance(stage2, ParallelAgent)
     assert stage2.name == "SynthesisSquad"
     assert len(stage2.sub_agents) == 3
     squad_models = {sub.name: sub.model.model for sub in stage2.sub_agents}
     assert squad_models == {
-        "BruteForceOracleAgent": "gemini-3.5-flash-lite",
-        "OptimalSolverAgent": "gemini-3.8-flash",
-        "AntiTestGeneratorAgent": "gemini-3.5-flash-lite",
+        "BruteForceOracleAgent": active.fast_model,
+        "OptimalSolverAgent": active.primary_model,
+        "AntiTestGeneratorAgent": active.fast_model,
     }
 
     assert isinstance(stage3, LoopAgent)
@@ -240,7 +245,32 @@ def test_root_agent_topology_and_free_tier_models() -> None:
     ]
     repair_agent = stage3.sub_agents[1]
     assert isinstance(repair_agent, LlmAgent)
-    assert repair_agent.model.model == "gemini-3.8-flash"
+    assert repair_agent.model.model == active.primary_model
+
+    # Default (no .env override) topology routes strictly to gemini-3.8-flash / gemini-3.5-flash-lite
+    default_root = build_root_agent(settings=SwarmSettings(_env_file=None))
+    d1, d2, d3 = default_root.sub_agents
+    assert d1.model.model == "gemini-3.8-flash"
+    assert {sub.name: sub.model.model for sub in d2.sub_agents} == {
+        "BruteForceOracleAgent": "gemini-3.5-flash-lite",
+        "OptimalSolverAgent": "gemini-3.8-flash",
+        "AntiTestGeneratorAgent": "gemini-3.5-flash-lite",
+    }
+    assert d3.sub_agents[1].model.model == "gemini-3.8-flash"
+
+    # Every LlmAgent must wrap Gemini with HttpRetryOptions & before_model_callback
+    all_llm_agents = [stage1, *stage2.sub_agents, repair_agent, d1, *d2.sub_agents, d3.sub_agents[1]]
+    for llm_agent in all_llm_agents:
+        assert isinstance(llm_agent, LlmAgent)
+        assert isinstance(llm_agent.model, Gemini)
+        assert llm_agent.before_model_callback is not None
+        opts = llm_agent.model.retry_options
+        assert opts is not None
+        assert opts.initial_delay == 2.0
+        assert opts.exp_base == 2.0
+        assert opts.max_delay == 30.0
+        assert opts.attempts == 6
+        assert opts.http_status_codes == [429, 500, 502, 503, 504]
 
 
 @pytest.mark.integration
@@ -298,6 +328,76 @@ async def test_mocked_adk_trajectory_with_stub_fuzzer() -> None:
     assert telemetry.counterexample_history[1].verdict == Verdict.AC
     assert "std::sort" in telemetry.final_code
     assert "+    std::sort" in telemetry.unified_diff
+    assert telemetry.rate_limit_stats["tiers"]["primary"]["total_requests"] == 3
+    assert telemetry.rate_limit_stats["tiers"]["fast"]["total_requests"] == 2
+
+
+@pytest.mark.integration
+async def test_synthesis_squad_parallel_jitter_prevents_t0_burst() -> None:
+    from google.adk.runners import Runner
+    from google.adk.sessions import InMemorySessionService
+
+    from stress_swarm.agents.synthesis_squad import build_synthesis_squad
+    from stress_swarm.config import FreeTierRateLimiter
+
+    payloads = _sample_payloads()
+    call_times: list[tuple[str, float]] = []
+    t_start = time.monotonic()
+
+    class TimedMockLlm(ScriptedSwarmLlm):
+        async def generate_content_async(
+            self,
+            llm_request: LlmRequest,
+            stream: bool = False,
+        ) -> AsyncGenerator[LlmResponse, None]:
+            elapsed = time.monotonic() - t_start
+            async for resp in super().generate_content_async(llm_request, stream=stream):
+                call_times.append((self._calls[-1], elapsed))
+                yield resp
+
+    settings = SwarmSettings(
+        _env_file=None,
+        rate_limit_jitter_min_seconds=0.2,
+        rate_limit_jitter_max_seconds=1.0,
+    )
+    limiter = FreeTierRateLimiter(settings)
+    squad = build_synthesis_squad(
+        settings=settings,
+        rate_limiter=limiter,
+        primary_llm=TimedMockLlm(model="gemini-3.8-flash", payloads=payloads),
+        fast_llm=TimedMockLlm(model="gemini-3.5-flash-lite", payloads=payloads),
+    )
+
+    session_service = InMemorySessionService()
+    await session_service.create_session(
+        app_name="jitter_test",
+        user_id="u1",
+        session_id="s1",
+        state={
+            "problem_statement": "Sum distinct values.",
+            "math_analysis": payloads["math_reducer"].model_dump(),
+        },
+    )
+    runner = Runner(app_name="jitter_test", agent=squad, session_service=session_service)
+    t_start = time.monotonic()
+    try:
+        async for _ in runner.run_async(
+            user_id="u1",
+            session_id="s1",
+            new_message=types.Content(
+                role="user",
+                parts=[types.Part.from_text(text="Sum distinct values.")],
+            ),
+        ):
+            pass
+    finally:
+        await runner.close()
+
+    assert len(call_times) == 3
+    assert all(elapsed >= 0.18 for _, elapsed in call_times)
+    snap = limiter.snapshot()
+    assert snap["tiers"]["primary"]["total_requests"] == 1
+    assert snap["tiers"]["fast"]["total_requests"] == 2
 
 
 @pytest.mark.sandbox

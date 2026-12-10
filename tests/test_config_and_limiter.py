@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 
 import pytest
 from pydantic import ValidationError
@@ -15,6 +16,7 @@ from stress_swarm.config import (
     ModelTier,
     RateLimitExceededError,
     SwarmSettings,
+    get_gemini_retry_options,
     get_model_for_role,
     validate_free_tier_model,
 )
@@ -165,6 +167,37 @@ def test_rate_limiter_tpm_pacing() -> None:
     clock.advance(5.0)
     waited = limiter.acquire(ModelTier.PRIMARY, estimated_tokens=400)
     assert waited == pytest.approx(55.0)
+
+
+def test_rate_limiter_aacquire_jitter_and_retry_options() -> None:
+    opts = get_gemini_retry_options()
+    assert opts.initial_delay == 2.0
+    assert opts.exp_base == 2.0
+    assert opts.max_delay == 30.0
+    assert opts.attempts == 6
+    assert opts.http_status_codes == [429, 500, 502, 503, 504]
+
+    clock = FakeClock()
+    settings = SwarmSettings(_env_file=None, rpm_limit_fast=10, rpd_limit_fast=100)
+    limiter = FreeTierRateLimiter(
+        settings,
+        time_fn=clock.time,
+        sleep_fn=clock.sleep,
+        async_sleep_fn=clock.async_sleep,
+        jitter_rng=random.Random(42),
+    )
+
+    async def run() -> list[float]:
+        return [
+            await limiter.aacquire(ModelTier.FAST, estimated_tokens=100, jitter_range=(0.2, 1.0))
+            for _ in range(3)
+        ]
+
+    waits = asyncio.run(run())
+    assert len(waits) == 3
+    assert all(0.2 <= w <= 1.0 for w in waits)
+    assert len(set(waits)) == 3  # distinct staggered jitter intervals
+    assert clock.slept == pytest.approx(waits)
 
 
 def test_circuit_breaker_transitions() -> None:
