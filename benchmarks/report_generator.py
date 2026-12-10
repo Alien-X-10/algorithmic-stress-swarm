@@ -149,7 +149,7 @@ def render_markdown_report(records: list[dict[str, Any]]) -> str:
         return "# Ablation Evaluation Report\n\nNo benchmark records found.\n"
 
     lines = [
-        "# Algorithmic Stress-Test Swarm — Ablation Report",
+        "# Algorithmic Stress-Test Swarm - Ablation Report",
         "",
         "## Summary Table",
         "",

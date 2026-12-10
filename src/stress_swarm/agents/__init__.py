@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any
 
+import httpx
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.google_llm import Gemini
@@ -52,6 +54,8 @@ class GuardedGemini(Gemini):
     _tier: ModelTier = PrivateAttr()
     _rate_limiter: FreeTierRateLimiter = PrivateAttr()
     _circuit_breaker: CircuitBreaker = PrivateAttr()
+    _transport_retries: int = PrivateAttr(default=3)
+    _transport_retry_base_delay: float = PrivateAttr(default=1.5)
 
     def __init__(
         self,
@@ -62,6 +66,8 @@ class GuardedGemini(Gemini):
         circuit_breaker: CircuitBreaker,
         api_key: str = "",
         retry_options: types.HttpRetryOptions | None = None,
+        transport_retries: int = 3,
+        transport_retry_base_delay: float = 1.5,
         **kwargs: Any,
     ) -> None:
         validated_model = validate_free_tier_model(model)
@@ -78,6 +84,8 @@ class GuardedGemini(Gemini):
         self._tier = tier
         self._rate_limiter = rate_limiter
         self._circuit_breaker = circuit_breaker
+        self._transport_retries = max(0, transport_retries)
+        self._transport_retry_base_delay = max(0.0, transport_retry_base_delay)
 
     async def generate_content_async(
         self,
@@ -97,8 +105,21 @@ class GuardedGemini(Gemini):
                 est_tokens = estimate_request_tokens(llm_request)
                 await self._rate_limiter.aacquire(self._tier, estimated_tokens=est_tokens)
 
-            async for response in super().generate_content_async(llm_request, stream=stream):
-                yield response
+            for attempt in range(self._transport_retries + 1):
+                yielded_any = False
+                try:
+                    async for response in super().generate_content_async(
+                        llm_request, stream=stream
+                    ):
+                        yielded_any = True
+                        yield response
+                    break
+                except (httpx.TransportError, ConnectionError, TimeoutError):
+                    if yielded_any or attempt >= self._transport_retries:
+                        raise
+                    delay = min(10.0, self._transport_retry_base_delay * (2**attempt))
+                    if delay > 0.0:
+                        await asyncio.sleep(delay)
         except Exception as exc:
             self._circuit_breaker.record_failure(str(exc))
             raise

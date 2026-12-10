@@ -416,6 +416,55 @@ async def test_synthesis_squad_parallel_jitter_prevents_t0_burst() -> None:
     assert snap["tiers"]["fast"]["total_requests"] == 2
 
 
+async def test_guarded_gemini_retries_transient_transport_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from google.adk.models.google_llm import Gemini
+
+    from stress_swarm.agents import GuardedGemini
+    from stress_swarm.config import CircuitBreaker, FreeTierRateLimiter, ModelTier
+
+    settings = SwarmSettings(_env_file=None)
+    limiter = FreeTierRateLimiter(settings)
+    breaker = CircuitBreaker(failure_threshold=2, reset_timeout_seconds=10.0)
+    model = GuardedGemini(
+        model="gemini-3.8-flash",
+        tier=ModelTier.PRIMARY,
+        rate_limiter=limiter,
+        circuit_breaker=breaker,
+        transport_retries=2,
+        transport_retry_base_delay=0.0,
+    )
+
+    attempts = 0
+
+    async def fake_super_gen(
+        _self: Gemini,
+        _req: LlmRequest,
+        stream: bool = False,
+    ) -> AsyncGenerator[LlmResponse, None]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        yield LlmResponse(
+            content=types.Content(role="model", parts=[types.Part.from_text(text="ok")]),
+            turn_complete=True,
+        )
+
+    monkeypatch.setattr(Gemini, "generate_content_async", fake_super_gen)
+    req = LlmRequest(
+        model="gemini-3.8-flash",
+        contents=[types.Content(role="user", parts=[types.Part.from_text(text="hi")])],
+    )
+    chunks = [resp async for resp in model.generate_content_async(req)]
+    assert len(chunks) == 1
+    assert attempts == 2
+    assert breaker.consecutive_failures == 0
+    assert breaker.trip_count == 0
+
+
 @pytest.mark.sandbox
 @pytest.mark.integration
 async def test_adk_swarm_end_to_end_live_docker_repair() -> None:

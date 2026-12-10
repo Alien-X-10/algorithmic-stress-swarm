@@ -183,7 +183,7 @@ def _solve_single_shot(
 
 
 def load_completed_keys(output_path: Path) -> set[tuple[str, str]]:
-    """Load already-finished ``(mode, problem_id)`` pairs from a JSONL checkpoint."""
+    """Load finished non-ERROR ``(mode, problem_id)`` pairs from a JSONL checkpoint."""
     done: set[tuple[str, str]] = set()
     if not output_path.exists():
         return done
@@ -194,7 +194,8 @@ def load_completed_keys(output_path: Path) -> set[tuple[str, str]]:
                 continue
             try:
                 row = json.loads(line)
-                done.add((str(row["mode"]), str(row["problem_id"])))
+                if str(row.get("verdict", "")) != Verdict.ERROR.value:
+                    done.add((str(row["mode"]), str(row["problem_id"])))
             except (json.JSONDecodeError, KeyError):
                 continue
     return done
