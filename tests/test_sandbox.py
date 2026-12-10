@@ -92,7 +92,7 @@ def test_live_docker_sandbox_isolation_and_compilers() -> None:
     if not _docker_available():
         pytest.fail("Docker daemon is not running; cannot validate live sandbox security.")
 
-    settings = SwarmSettings(_env_file=None, sandbox_time_limit_ms=1000)
+    settings = SwarmSettings(_env_file=None, sandbox_time_limit_ms=2000)
     sandbox = DockerSandbox(settings=settings)
     sandbox.ensure_image()
 

@@ -266,10 +266,14 @@ class SandboxSession:
         self.stage_files({src_filename: clean_code}, dest_dir="/work")
 
         if profile == "sanitizer":
+            # Disable PIE so ASan shadow mappings do not collide with high-entropy ASLR
+            # bases on Linux 6.x / WSL2 kernels inside non-privileged containers.
             flags = [
                 "-std=c++20",
                 "-O1",
                 "-g",
+                "-no-pie",
+                "-fno-pie",
                 "-fno-omit-frame-pointer",
                 "-fsanitize=address,undefined",
                 "-fno-sanitize-recover=all",

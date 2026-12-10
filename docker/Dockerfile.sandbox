@@ -4,8 +4,8 @@ FROM python:3.12-slim-bookworm
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:exitcode=77 \
-    UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:exitcode=78
+    ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:exitcode=77:symbolize=0 \
+    UBSAN_OPTIONS=halt_on_error=1:exitcode=78
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends g++ && \
