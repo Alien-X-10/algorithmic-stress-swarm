@@ -1,0 +1,35 @@
+# Secrets & environment
+.env
+.env.local
+.env.*.local
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# ADK & runtime scratch
+.adk/
+.swarm_tmp/
+*.db
+*.sqlite
+*.log
+
+# Generated benchmark artifacts (keep directory)
+benchmarks/results/*.jsonl
+benchmarks/results/*.md
+!benchmarks/results/.gitkeep
