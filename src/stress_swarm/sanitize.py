@@ -46,6 +46,8 @@ def strip_code_fences(text: str, preferred_language: str | None = None) -> str:
 
     Behavior:
     - Normalizes CRLF line endings and strips UTF-8 BOM.
+    - Never strips HTML-like angle brackets so C++ headers (``#include <bits/stdc++.h>``)
+      and template syntax (``vector<long long>``) are preserved verbatim.
     - If one or more closed markdown code fences exist, selects the matching block
       for ``preferred_language`` (or the longest block when multiple exist).
     - If an unclosed leading fence exists (e.g. truncated LLM stream), strips the

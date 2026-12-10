@@ -7,6 +7,7 @@ import pytest
 
 from stress_swarm.config import SwarmSettings
 from stress_swarm.sandbox.runner import DockerSandbox, classify_execution
+from stress_swarm.sanitize import strip_code_fences
 from stress_swarm.schemas import Verdict
 
 
@@ -198,3 +199,85 @@ int main() {
     bad_cpp = "int main() { this_is_not_valid_cpp }"
     ce_res = sandbox.compile_and_run_cpp(bad_cpp, profile="o2")
     assert ce_res.verdict == Verdict.CE
+
+
+def test_sanitize_preserves_cpp_angle_brackets_and_templates() -> None:
+    raw = """Here is the solution:
+```cpp
+#include <bits/stdc++.h>
+using namespace std;
+
+int main() {
+    vector<long long> nums = {3, 1, 2};
+    vector<pair<long long, int>> indexed;
+    for (int i = 0; i < static_cast<int>(nums.size()); ++i) {
+        if (nums[i] >= 1 && nums[i] <= 10) {
+            indexed.emplace_back(nums[i], i);
+        }
+    }
+    sort(indexed.begin(), indexed.end());
+    cout << indexed[0].first << " " << indexed[0].second << "\\n";
+    return 0;
+}
+```
+Hope this helps!"""
+    cleaned = strip_code_fences(raw, preferred_language="cpp")
+    assert "#include <bits/stdc++.h>" in cleaned
+    assert "vector<long long>" in cleaned
+    assert "vector<pair<long long, int>>" in cleaned
+    assert "static_cast<int>" in cleaned
+    assert "<< indexed[0].first <<" in cleaned
+
+
+@pytest.mark.sandbox
+def test_bits_stdc_and_vector_long_long_compile_and_run_in_sandbox() -> None:
+    if not _docker_available():
+        pytest.fail("Docker daemon is not running; cannot validate C++ header compilation.")
+
+    cpp_code = """```cpp
+#include <bits/stdc++.h>
+using namespace std;
+
+int main() {
+    ios::sync_with_stdio(false);
+    cin.tie(nullptr);
+    int n;
+    if (!(cin >> n)) return 0;
+    vector<long long> a(n);
+    for (int i = 0; i < n; ++i) cin >> a[i];
+    sort(a.begin(), a.end());
+    vector<pair<long long, long long>> pairs;
+    pairs.reserve(n);
+    long long pref = 0;
+    for (long long x : a) {
+        pref += x;
+        pairs.emplace_back(x, pref);
+    }
+    cout << pairs.back().first << " " << pairs.back().second << "\\n";
+    return 0;
+}
+```"""
+    stripped = strip_code_fences(cpp_code, preferred_language="cpp")
+    assert "#include <bits/stdc++.h>" in stripped
+    assert "vector<long long>" in stripped
+    assert "vector<pair<long long, long long>>" in stripped
+
+    settings = SwarmSettings(_env_file=None, sandbox_time_limit_ms=2000)
+    sandbox = DockerSandbox(settings=settings)
+    with sandbox.session() as sess:
+        (asan_bin, asan_comp), (o2_bin, o2_comp) = sess.compile_cpp_dual("bits_test", cpp_code)
+        assert asan_comp.ok, f"ASan/UBSan compile failed: {asan_comp.stderr}"
+        assert o2_comp.ok, f"O2 compile failed: {o2_comp.stderr}"
+
+        run_asan = sess.run_binary(
+            asan_bin,
+            stdin_data="4\n100000000000 5 20 10\n",
+            profile="sanitizer",
+        )
+        run_o2 = sess.run_binary(
+            o2_bin,
+            stdin_data="4\n100000000000 5 20 10\n",
+            profile="o2",
+        )
+        assert run_asan.ok and run_asan.stdout.strip() == "100000000000 100000000035"
+        assert run_o2.ok and run_o2.stdout.strip() == "100000000000 100000000035"

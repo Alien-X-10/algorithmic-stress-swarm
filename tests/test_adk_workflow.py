@@ -272,6 +272,22 @@ def test_root_agent_topology_and_free_tier_models() -> None:
         assert opts.attempts == 6
         assert opts.http_status_codes == [429, 500, 502, 503, 504]
 
+    # Verify C++ synthesis and repair instructions explicitly require complete headers & angle brackets
+    from types import SimpleNamespace
+
+    from stress_swarm.agents.repair_loop import _repair_instruction
+    from stress_swarm.agents.synthesis_squad import _optimal_instruction, _oracle_instruction
+
+    dummy_ctx = SimpleNamespace(
+        user_content=None,
+        state={"problem_statement": "Sample", "math_analysis": {}},
+    )
+
+    for instr_fn in (_oracle_instruction, _optimal_instruction, _repair_instruction):
+        prompt_text = instr_fn(dummy_ctx)  # type: ignore[arg-type]
+        assert "#include <bits/stdc++.h>" in prompt_text
+        assert "vector<long long>" in prompt_text
+
 
 @pytest.mark.integration
 async def test_mocked_adk_trajectory_with_stub_fuzzer() -> None:

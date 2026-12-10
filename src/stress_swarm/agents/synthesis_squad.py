@@ -26,10 +26,14 @@ def _oracle_instruction(ctx: ReadonlyContext) -> str:
     analysis = format_state_block(ctx.state.get("math_analysis"))
     return (
         "You are BruteForceOracleAgent.\n"
-        "Write a 100% obviously-correct C++20 reference oracle (CodeArtifact JSON with language='cpp20') "
+        "Write a 100% obviously-correct, self-contained C++20 reference oracle (CodeArtifact JSON with language='cpp20') "
         "for SMALL inputs (e.g. N <= 12). Prioritize mathematical simplicity and brute-force exhaustiveness "
-        "over speed. Read from std::cin, write to std::cout, use 64-bit long long where sums/products can grow, "
-        "and emit raw compilable C++20 code without markdown fences.\n\n"
+        "over speed.\n"
+        "Strict formatting rules:\n"
+        "- Begin with complete headers including `#include <bits/stdc++.h>` (never omit `#include <...>` headers).\n"
+        "- Preserve exact C++ angle-bracket syntax (`#include <bits/stdc++.h>`, `std::vector<long long>`, `std::pair<...>`, `<<`, `>>`).\n"
+        "- Read from `std::cin`, write to `std::cout`, use 64-bit `long long` where sums/products can grow, "
+        "and emit the complete compilable C++20 source file without markdown fences.\n\n"
         f"Problem Statement:\n{problem}\n\n"
         f"MathAnalysis:\n{analysis}\n"
     )
@@ -40,10 +44,14 @@ def _optimal_instruction(ctx: ReadonlyContext) -> str:
     analysis = format_state_block(ctx.state.get("math_analysis"))
     return (
         "You are OptimalSolverAgent.\n"
-        "Write an optimal, production-quality C++20 solution (CodeArtifact JSON with language='cpp20') "
-        "meeting the target time and space complexity in MathAnalysis. Use std::ios::sync_with_stdio(false); "
-        "std::cin.tie(nullptr); guard against signed 32-bit/64-bit overflow, out-of-bounds indexing, and all "
-        "cataloged edge cases. Emit raw compilable C++20 code without markdown fences.\n\n"
+        "Write an optimal, self-contained, production-quality C++20 solution (CodeArtifact JSON with language='cpp20') "
+        "meeting the target time and space complexity in MathAnalysis.\n"
+        "Strict formatting rules:\n"
+        "- Begin with complete headers including `#include <bits/stdc++.h>` (never omit `#include <...>` headers).\n"
+        "- Preserve exact C++ angle-bracket syntax (`#include <bits/stdc++.h>`, `std::vector<long long>`, `std::pair<...>`, `<<`, `>>`).\n"
+        "- Use `std::ios::sync_with_stdio(false); std::cin.tie(nullptr);`, guard against signed 32-bit/64-bit overflow, "
+        "out-of-bounds indexing, and all cataloged edge cases.\n"
+        "- Emit the complete compilable C++20 source file without markdown fences.\n\n"
         f"Problem Statement:\n{problem}\n\n"
         f"MathAnalysis:\n{analysis}\n"
     )
