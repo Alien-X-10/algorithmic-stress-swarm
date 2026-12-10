@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from google import genai
+from google.genai import types
 
 from stress_swarm.agent import run_swarm
 from stress_swarm.config import (
@@ -20,6 +21,7 @@ from stress_swarm.config import (
     FreeTierRateLimiter,
     ModelTier,
     SwarmSettings,
+    get_gemini_retry_options,
     get_settings,
 )
 from stress_swarm.fuzzer.differential import outputs_match
@@ -160,13 +162,17 @@ def _solve_single_shot(
     """Baseline single-shot solve with ``PRIMARY_MODEL`` (no oracle/fuzzer/repair)."""
     prompt = (
         "Solve the competitive programming problem below in C++20.\n"
-        "Output ONLY valid C++20 source code reading from std::cin and writing to std::cout.\n\n"
+        "Include complete headers (e.g. `#include <bits/stdc++.h>`) and output ONLY valid C++20 source code "
+        "reading from std::cin and writing to std::cout.\n\n"
         f"{suite.description}"
     )
 
     def _call() -> str:
         limiter.acquire(ModelTier.PRIMARY, estimated_tokens=max(400, len(prompt) // 4))
-        client = genai.Client(api_key=settings.gemini_api_key or None)
+        client = genai.Client(
+            api_key=settings.gemini_api_key or None,
+            http_options=types.HttpOptions(retry_options=get_gemini_retry_options()),
+        )
         response = client.models.generate_content(
             model=settings.primary_model,
             contents=prompt,
@@ -322,14 +328,30 @@ async def run_ablation_suite(
     file_mode = "a" if resume and output_path.exists() else "w"
 
     problem_list = list(problems)
+    total_problems = len(problem_list)
     records: list[dict[str, Any]] = []
 
     with output_path.open(file_mode, encoding="utf-8") as fh:
         for mode in modes:
-            for suite in problem_list:
+            print(
+                f"[ablation] Starting mode='{mode}' ({total_problems} problem(s))",
+                flush=True,
+            )
+            for idx, suite in enumerate(problem_list, start=1):
                 key = (mode, suite.problem_id)
                 if key in completed:
+                    print(
+                        f"[ablation] [{idx}/{total_problems}] Skipping cached mode='{mode}' "
+                        f"problem='{suite.problem_id}'",
+                        flush=True,
+                    )
                     continue
+                print(
+                    f"[ablation] [{idx}/{total_problems}] Running mode='{mode}' "
+                    f"problem='{suite.problem_id}' (tests={len(suite.inputs)}, "
+                    f"tl={suite.time_limit_ms}ms)...",
+                    flush=True,
+                )
                 record = await evaluate_problem(
                     suite,
                     mode=mode,
@@ -347,6 +369,16 @@ async def run_ablation_suite(
                 fh.flush()
                 records.append(record)
                 completed.add(key)
+                err_suffix = f" error={record['error']}" if record.get("error") else ""
+                print(
+                    f"[ablation] [{idx}/{total_problems}] Finished mode='{mode}' "
+                    f"problem='{suite.problem_id}' -> verdict={record['verdict']} "
+                    f"passed={record['official_passed']}/{record['official_total']} "
+                    f"iters={record['iterations_used']} time={record['wall_time_ms']:.1f}ms"
+                    f"{err_suffix}",
+                    flush=True,
+                )
+            print(f"[ablation] Completed mode='{mode}'", flush=True)
 
     return records
 
@@ -378,12 +410,21 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     settings = get_settings()
+    source_desc = str(args.local_jsonl) if args.local_jsonl else f"deepmind/code_contests:{args.split}"
+    print(
+        f"[ablation] Loading up to {args.limit} problem(s) from {source_desc}...",
+        flush=True,
+    )
     problems = list(
         iter_code_contests_problems(
             split=args.split,
             limit=args.limit,
             local_jsonl=args.local_jsonl,
         )
+    )
+    print(
+        f"[ablation] Loaded {len(problems)} problem(s): {[p.problem_id for p in problems]}",
+        flush=True,
     )
     if not problems:
         print("No evaluation problems loaded.", file=sys.stderr)
